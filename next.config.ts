@@ -1,12 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  output: "export",
-  basePath: "/check-followback",
-  assetPrefix: "/check-followback",
-  images: {
-    unoptimized: true,
-  },
+  output: 'export',
+  // You do not need to add a basePath here, the workflow handles it!
 };
 
 export default nextConfig;
