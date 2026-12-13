@@ -1,5 +1,6 @@
 /**
- * Instagram export relationship item → normalized username (lowercase) + follow timestamp.
+ * Instagram export relationship item → normalized username (lowercase),
+ * deleted-account helpers, and follow timestamp formatting.
  */
 
 export type RelationshipEntry = {
@@ -12,6 +13,26 @@ export function normalizeUsername(raw: string): string | null {
   if (s.startsWith("@")) s = s.slice(1).trim();
   if (s.length === 0) return null;
   return s.toLowerCase();
+}
+
+export function isDeletedInstagramAccount(username: string): boolean {
+  return /^__deleted__/i.test(username);
+}
+
+/**
+ * Decodes Instagram's letter-encoded numeric ID suffix (a=0 .. j=9)
+ * on `__deleted__...` placeholder handles when present.
+ */
+export function decodeDeletedAccountId(username: string): string | null {
+  if (!isDeletedInstagramAccount(username)) return null;
+  const suffix = username.replace(/^__deleted__/i, "").toLowerCase();
+  if (!suffix || !/^[a-j]+$/.test(suffix)) return null;
+
+  let digits = "";
+  for (const ch of suffix) {
+    digits += String(ch.charCodeAt(0) - 97);
+  }
+  return digits;
 }
 
 export function usernameFromInstagramUrl(href: string): string | null {
@@ -119,13 +140,19 @@ export function extractRelationshipEntry(item: unknown): RelationshipEntry | nul
   };
 }
 
-function timestampToDate(timestamp: number | null | undefined): Date | null {
+export function normalizeTimestampSeconds(
+  timestamp: number | null | undefined,
+): number | null {
   if (timestamp == null || !Number.isFinite(timestamp) || timestamp <= 0) {
     return null;
   }
-  // Instagram uses Unix seconds; guard against millisecond timestamps if ever encountered.
-  const ms = timestamp > 1e12 ? timestamp : timestamp * 1000;
-  const date = new Date(ms);
+  return timestamp > 1e12 ? Math.floor(timestamp / 1000) : Math.trunc(timestamp);
+}
+
+function timestampToDate(timestamp: number | null | undefined): Date | null {
+  const seconds = normalizeTimestampSeconds(timestamp);
+  if (seconds === null) return null;
+  const date = new Date(seconds * 1000);
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
@@ -143,6 +170,19 @@ export function formatFollowDate(
   }).format(date);
 }
 
+/** Short date without time for compact summary cards (e.g., "12 Mar 2026"). */
+export function formatShortDate(
+  timestamp: number | null | undefined,
+  locale?: string,
+): string {
+  const date = timestampToDate(timestamp);
+  if (!date) return "";
+
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+  }).format(date);
+}
+
 /** Spreadsheet-friendly local date for CSV export (YYYY-MM-DD HH:mm:ss). */
 export function formatFollowDateForCsv(timestamp: number | null | undefined): string {
   const date = timestampToDate(timestamp);
@@ -153,4 +193,10 @@ export function formatFollowDateForCsv(timestamp: number | null | undefined): st
     `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
     `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
   ].join(" ");
+}
+
+/** Local YYYY-MM-DD stamp for CSV/JSON filenames. */
+export function formatLocalDateStamp(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }

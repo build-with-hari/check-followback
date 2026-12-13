@@ -10,6 +10,10 @@ export type InstagramParseSuccess = {
   followerUsernames: string[];
   followingTimestamps: Record<string, number | null>;
   followerTimestamps: Record<string, number | null>;
+  pendingRequestUsernames: string[];
+  pendingRequestTimestamps: Record<string, number | null>;
+  recentlyUnfollowedUsernames: string[];
+  recentlyUnfollowedTimestamps: Record<string, number | null>;
 };
 
 export type InstagramParseFailure = {
@@ -21,15 +25,19 @@ export type InstagramParseResult = InstagramParseSuccess | InstagramParseFailure
 
 const IGNORED_RELATIONSHIP_BASENAMES = new Set(
   [
-    "recently_unfollowed_profiles.json",
     "removed_suggestions.json",
     "blocked_profiles.json",
     "close_friends.json",
-    "pending_follow_requests.json",
     "recent_follow_requests.json",
     "custom_lists.json",
   ].map((s) => s.toLowerCase()),
 );
+
+type FileKind =
+  | "following"
+  | "followers"
+  | "pendingRequests"
+  | "recentlyUnfollowed";
 
 function normalizeZipPath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -54,12 +62,31 @@ function isFollowersBasename(basename: string): boolean {
   return /^followers_.+\.json$/i.test(basename);
 }
 
-/** ZIP: ingest following.json / following_*.json / followers_*.json (not denylisted), any path under export. */
-function zipMemberMatchesExportBasename(normalizedPath: string): boolean {
-  const base = basenameFromPath(normalizedPath);
-  if (!base.toLowerCase().endsWith(".json")) return false;
-  if (isIgnoredBasename(base)) return false;
-  return isFollowingBasename(base) || isFollowersBasename(base);
+function isPendingRequestsBasename(basename: string): boolean {
+  const lower = basename.toLowerCase();
+  return (
+    lower === "pending_follow_requests.json" ||
+    /^pending_follow_requests_.+\.json$/i.test(basename)
+  );
+}
+
+function isRecentlyUnfollowedBasename(basename: string): boolean {
+  const lower = basename.toLowerCase();
+  return (
+    lower === "recently_unfollowed_profiles.json" ||
+    lower === "recently_unfollowed_accounts.json" ||
+    /^recently_unfollowed_.+\.json$/i.test(basename)
+  );
+}
+
+function classifyByBasename(basename: string): FileKind | null {
+  if (!basename.toLowerCase().endsWith(".json")) return null;
+  if (isIgnoredBasename(basename)) return null;
+  if (isFollowingBasename(basename)) return "following";
+  if (isFollowersBasename(basename)) return "followers";
+  if (isPendingRequestsBasename(basename)) return "pendingRequests";
+  if (isRecentlyUnfollowedBasename(basename)) return "recentlyUnfollowed";
+  return null;
 }
 
 type ParsedShard = {
@@ -68,41 +95,23 @@ type ParsedShard = {
   entries: RelationshipEntry[];
 };
 
-function parseFollowersPayload(data: unknown): ParsedShard {
-  let items: unknown[] = [];
-  if (Array.isArray(data)) {
-    items = data;
-  } else if (data !== null && typeof data === "object") {
-    const rf = (data as Record<string, unknown>).relationships_followers;
-    if (Array.isArray(rf)) items = rf;
+function extractItemsArray(data: unknown, candidateKeys: string[]): unknown[] {
+  if (Array.isArray(data)) return data;
+  if (data !== null && typeof data === "object") {
+    const o = data as Record<string, unknown>;
+    for (const key of candidateKeys) {
+      if (Array.isArray(o[key])) return o[key] as unknown[];
+    }
   }
-
-  const entries: RelationshipEntry[] = [];
-  for (const item of items) {
-    const entry = extractRelationshipEntry(item);
-    if (entry) entries.push(entry);
-  }
-
-  return {
-    rawEntryCount: items.length,
-    parsedCount: entries.length,
-    entries,
-  };
+  return [];
 }
 
-function parseFollowingPayload(data: unknown): ParsedShard {
-  let items: unknown[] = [];
-  if (data !== null && typeof data === "object" && !Array.isArray(data)) {
-    const rf = (data as Record<string, unknown>).relationships_following;
-    if (Array.isArray(rf)) items = rf;
-  }
-
+function parseShardFromItems(items: unknown[]): ParsedShard {
   const entries: RelationshipEntry[] = [];
   for (const item of items) {
     const entry = extractRelationshipEntry(item);
     if (entry) entries.push(entry);
   }
-
   return {
     rawEntryCount: items.length,
     parsedCount: entries.length,
@@ -112,12 +121,38 @@ function parseFollowingPayload(data: unknown): ParsedShard {
 
 function parseFollowersJsonText(text: string): ParsedShard {
   const data: unknown = JSON.parse(text);
-  return parseFollowersPayload(data);
+  return parseShardFromItems(
+    extractItemsArray(data, ["relationships_followers"]),
+  );
 }
 
 function parseFollowingJsonText(text: string): ParsedShard {
   const data: unknown = JSON.parse(text);
-  return parseFollowingPayload(data);
+  const items =
+    data !== null && typeof data === "object" && !Array.isArray(data)
+      ? extractItemsArray(data, ["relationships_following"])
+      : [];
+  return parseShardFromItems(items);
+}
+
+function parsePendingRequestsJsonText(text: string): ParsedShard {
+  const data: unknown = JSON.parse(text);
+  return parseShardFromItems(
+    extractItemsArray(data, [
+      "relationships_follow_requests_sent",
+      "relationships_pending_follow_requests",
+    ]),
+  );
+}
+
+function parseRecentlyUnfollowedJsonText(text: string): ParsedShard {
+  const data: unknown = JSON.parse(text);
+  return parseShardFromItems(
+    extractItemsArray(data, [
+      "relationships_unfollowed_users",
+      "relationships_unfollowed_profiles",
+    ]),
+  );
 }
 
 type ParseDiagnostics = {
@@ -163,12 +198,16 @@ function mergeUniqueEntries(entries: RelationshipEntry[]): {
   };
 }
 
-async function readZipEntries(zipBuffer: ArrayBuffer): Promise<{
+type CollectedTexts = {
   followingTexts: string[];
   followerTexts: string[];
+  pendingRequestTexts: string[];
+  recentlyUnfollowedTexts: string[];
   jsonEntryCount: number;
   matchedPathCount: number;
-}> {
+};
+
+async function readZipEntries(zipBuffer: ArrayBuffer): Promise<CollectedTexts> {
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(zipBuffer);
@@ -178,6 +217,8 @@ async function readZipEntries(zipBuffer: ArrayBuffer): Promise<{
 
   const followingTexts: string[] = [];
   const followerTexts: string[] = [];
+  const pendingRequestTexts: string[] = [];
+  const recentlyUnfollowedTexts: string[] = [];
   let jsonEntryCount = 0;
   let matchedPathCount = 0;
 
@@ -192,28 +233,39 @@ async function readZipEntries(zipBuffer: ArrayBuffer): Promise<{
     if (!base.toLowerCase().endsWith(".json")) continue;
     jsonEntryCount += 1;
 
-    if (!zipMemberMatchesExportBasename(normalized)) continue;
-
-    const isFollowing = isFollowingBasename(base);
-    const isFollowers = isFollowersBasename(base);
-    if (!isFollowing && !isFollowers) continue;
+    const kind = classifyByBasename(base);
+    if (!kind) continue;
 
     matchedPathCount += 1;
-
     const text = await entry.async("string");
-    if (isFollowing) followingTexts.push(text);
-    else followerTexts.push(text);
+
+    switch (kind) {
+      case "following":
+        followingTexts.push(text);
+        break;
+      case "followers":
+        followerTexts.push(text);
+        break;
+      case "pendingRequests":
+        pendingRequestTexts.push(text);
+        break;
+      case "recentlyUnfollowed":
+        recentlyUnfollowedTexts.push(text);
+        break;
+    }
   }
 
-  return { followingTexts, followerTexts, jsonEntryCount, matchedPathCount };
+  return {
+    followingTexts,
+    followerTexts,
+    pendingRequestTexts,
+    recentlyUnfollowedTexts,
+    jsonEntryCount,
+    matchedPathCount,
+  };
 }
 
-async function collectFromZipFile(file: File): Promise<{
-  followingTexts: string[];
-  followerTexts: string[];
-  jsonEntryCount: number;
-  matchedPathCount: number;
-}> {
+async function collectFromZipFile(file: File): Promise<CollectedTexts> {
   const buffer = await file.arrayBuffer();
   return readZipEntries(buffer);
 }
@@ -221,15 +273,13 @@ async function collectFromZipFile(file: File): Promise<{
 async function classifyLooseJsonFile(
   file: File,
   text: string,
-): Promise<"following" | "followers" | null> {
+): Promise<FileKind | null> {
   const base = basenameFromPath(file.name);
-  const lower = base.toLowerCase();
-
-  if (!lower.endsWith(".json")) return null;
+  if (!base.toLowerCase().endsWith(".json")) return null;
   if (isIgnoredBasename(base)) return null;
 
-  if (isFollowingBasename(base)) return "following";
-  if (isFollowersBasename(base)) return "followers";
+  const byName = classifyByBasename(base);
+  if (byName) return byName;
 
   let data: unknown;
   try {
@@ -242,6 +292,18 @@ async function classifyLooseJsonFile(
     const o = data as Record<string, unknown>;
     if (Array.isArray(o.relationships_following)) return "following";
     if (Array.isArray(o.relationships_followers)) return "followers";
+    if (
+      Array.isArray(o.relationships_follow_requests_sent) ||
+      Array.isArray(o.relationships_pending_follow_requests)
+    ) {
+      return "pendingRequests";
+    }
+    if (
+      Array.isArray(o.relationships_unfollowed_users) ||
+      Array.isArray(o.relationships_unfollowed_profiles)
+    ) {
+      return "recentlyUnfollowed";
+    }
   }
 
   return null;
@@ -252,13 +314,15 @@ export async function parseInstagramExportFromFiles(
 ): Promise<InstagramParseResult> {
   const followingTexts: string[] = [];
   const followerTexts: string[] = [];
+  const pendingRequestTexts: string[] = [];
+  const recentlyUnfollowedTexts: string[] = [];
   let zipHadJson = false;
   let zipMatchedAny = false;
 
   for (const file of files) {
     const name = file.name.toLowerCase();
     if (name.endsWith(".zip")) {
-      let collected;
+      let collected: CollectedTexts;
       try {
         collected = await collectFromZipFile(file);
       } catch (e) {
@@ -275,6 +339,8 @@ export async function parseInstagramExportFromFiles(
       zipMatchedAny ||= collected.matchedPathCount > 0;
       followingTexts.push(...collected.followingTexts);
       followerTexts.push(...collected.followerTexts);
+      pendingRequestTexts.push(...collected.pendingRequestTexts);
+      recentlyUnfollowedTexts.push(...collected.recentlyUnfollowedTexts);
       continue;
     }
 
@@ -283,7 +349,9 @@ export async function parseInstagramExportFromFiles(
       const kind = await classifyLooseJsonFile(file, text);
       if (!kind) continue;
       if (kind === "following") followingTexts.push(text);
-      else followerTexts.push(text);
+      else if (kind === "followers") followerTexts.push(text);
+      else if (kind === "pendingRequests") pendingRequestTexts.push(text);
+      else recentlyUnfollowedTexts.push(text);
     }
   }
 
@@ -328,6 +396,8 @@ export async function parseInstagramExportFromFiles(
 
   const rawFollowingParsed: RelationshipEntry[] = [];
   const rawFollowerParsed: RelationshipEntry[] = [];
+  const rawPendingParsed: RelationshipEntry[] = [];
+  const rawUnfollowedParsed: RelationshipEntry[] = [];
   let rawFollowingEntries = 0;
   let rawFollowerEntries = 0;
   let parsedFollowingPerFile = 0;
@@ -357,8 +427,27 @@ export async function parseInstagramExportFromFiles(
     throw e;
   }
 
+  // Optional extra files: ignore malformed shards rather than failing the core comparison.
+  for (const t of pendingRequestTexts) {
+    try {
+      rawPendingParsed.push(...parsePendingRequestsJsonText(t).entries);
+    } catch {
+      // skip invalid optional shard
+    }
+  }
+
+  for (const t of recentlyUnfollowedTexts) {
+    try {
+      rawUnfollowedParsed.push(...parseRecentlyUnfollowedJsonText(t).entries);
+    } catch {
+      // skip invalid optional shard
+    }
+  }
+
   const mergedFollowing = mergeUniqueEntries(rawFollowingParsed);
   const mergedFollowers = mergeUniqueEntries(rawFollowerParsed);
+  const mergedPending = mergeUniqueEntries(rawPendingParsed);
+  const mergedUnfollowed = mergeUniqueEntries(rawUnfollowedParsed);
 
   const diagnostics: ParseDiagnostics = {
     followerFilesFound: followerTexts.length,
@@ -396,5 +485,9 @@ export async function parseInstagramExportFromFiles(
     followerUsernames: mergedFollowers.usernames,
     followingTimestamps: mergedFollowing.timestamps,
     followerTimestamps: mergedFollowers.timestamps,
+    pendingRequestUsernames: mergedPending.usernames,
+    pendingRequestTimestamps: mergedPending.timestamps,
+    recentlyUnfollowedUsernames: mergedUnfollowed.usernames,
+    recentlyUnfollowedTimestamps: mergedUnfollowed.timestamps,
   };
 }

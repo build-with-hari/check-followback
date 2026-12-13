@@ -9,11 +9,18 @@ type SummaryCountsProps = {
   notFollowingBack: number;
   peopleYouDontFollowBack: number;
   mutuals: number;
+  pendingRequests: number;
+  recentlyUnfollowed: number;
+  diffCounts?: {
+    lostFollowers: number;
+    newFollowers: number;
+    unfollowedByYou: number;
+  } | null;
   selectedCategory: ResultCategoryId;
   onSelect: (id: ResultCategoryId) => void;
 };
 
-const CARD_ORDER: ResultCategoryId[] = [
+const CORE_CARDS: ResultCategoryId[] = [
   "following",
   "followers",
   "notFollowingBack",
@@ -21,12 +28,20 @@ const CARD_ORDER: ResultCategoryId[] = [
   "mutuals",
 ];
 
+const EXTRA_CARDS: ResultCategoryId[] = [
+  "pendingRequests",
+  "recentlyUnfollowed",
+];
+
+const DIFF_CARDS: ResultCategoryId[] = [
+  "lostFollowers",
+  "newFollowers",
+  "unfollowedByYou",
+];
+
 function countForCategory(
   id: ResultCategoryId,
-  props: Omit<
-    SummaryCountsProps,
-    "selectedCategory" | "onSelect"
-  >,
+  props: Omit<SummaryCountsProps, "selectedCategory" | "onSelect">,
 ): number {
   switch (id) {
     case "following":
@@ -39,6 +54,16 @@ function countForCategory(
       return props.peopleYouDontFollowBack;
     case "mutuals":
       return props.mutuals;
+    case "pendingRequests":
+      return props.pendingRequests;
+    case "recentlyUnfollowed":
+      return props.recentlyUnfollowed;
+    case "lostFollowers":
+      return props.diffCounts?.lostFollowers ?? 0;
+    case "newFollowers":
+      return props.diffCounts?.newFollowers ?? 0;
+    case "unfollowedByYou":
+      return props.diffCounts?.unfollowedByYou ?? 0;
   }
 }
 
@@ -47,51 +72,99 @@ export function SummaryCounts({
   onSelect,
   ...counts
 }: SummaryCountsProps) {
+  const showExtras = counts.pendingRequests > 0 || counts.recentlyUnfollowed > 0;
+  const showDiffs = Boolean(counts.diffCounts);
+
+  const renderCard = (id: ResultCategoryId, accent?: "emerald" | "amber") => {
+    const isActive = id === selectedCategory;
+    const value = countForCategory(id, counts);
+
+    const activeStyles =
+      accent === "emerald"
+        ? "border-emerald-600 bg-emerald-600 text-white dark:border-emerald-500 dark:bg-emerald-500"
+        : accent === "amber"
+          ? "border-amber-600 bg-amber-600 text-white dark:border-amber-500 dark:bg-amber-500"
+          : "border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500";
+
+    const activeLabelStyles =
+      accent === "emerald"
+        ? "text-emerald-100"
+        : accent === "amber"
+          ? "text-amber-100"
+          : "text-indigo-100";
+
+    return (
+      <button
+        key={id}
+        type="button"
+        aria-pressed={isActive}
+        onClick={() => onSelect(id)}
+        className={[
+          "cursor-pointer rounded-xl border px-4 py-3 text-left shadow-sm transition-colors",
+          isActive
+            ? activeStyles
+            : "border-zinc-200 bg-white hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:hover:border-zinc-700 dark:hover:bg-zinc-900",
+        ].join(" ")}
+      >
+        <div
+          className={[
+            "text-2xl font-semibold tabular-nums",
+            isActive ? "text-white" : "text-zinc-900 dark:text-zinc-50",
+          ].join(" ")}
+        >
+          {value.toLocaleString()}
+        </div>
+        <div
+          className={[
+            "mt-1 text-xs font-medium",
+            isActive ? activeLabelStyles : "text-zinc-500 dark:text-zinc-400",
+          ].join(" ")}
+        >
+          {CATEGORY_LABELS[id]}
+        </div>
+      </button>
+    );
+  };
+
   return (
-    <div
-      className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
-      role="group"
-      aria-label="Choose which list to show"
-    >
-      {CARD_ORDER.map((id) => {
-        const isActive = id === selectedCategory;
-        const value = countForCategory(id, counts);
-        return (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={isActive}
-            onClick={() => onSelect(id)}
-            className={[
-              "cursor-pointer rounded-xl border px-4 py-3 text-left shadow-sm transition-colors",
-              isActive
-                ? "border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500"
-                : "border-zinc-200 bg-white hover:border-zinc-300 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:hover:border-zinc-700 dark:hover:bg-zinc-900",
-            ].join(" ")}
+    <div className="space-y-4">
+      <div
+        className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+        role="group"
+        aria-label="Core follow categories"
+      >
+        {CORE_CARDS.map((id) => renderCard(id))}
+      </div>
+
+      {showExtras && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+            Extra Export Data
+          </div>
+          <div
+            className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+            role="group"
+            aria-label="Extra export categories"
           >
-            <div
-              className={[
-                "text-2xl font-semibold tabular-nums",
-                isActive
-                  ? "text-white"
-                  : "text-zinc-900 dark:text-zinc-50",
-              ].join(" ")}
-            >
-              {value.toLocaleString()}
-            </div>
-            <div
-              className={[
-                "mt-1 text-xs font-medium",
-                isActive
-                  ? "text-indigo-100"
-                  : "text-zinc-500 dark:text-zinc-400",
-              ].join(" ")}
-            >
-              {CATEGORY_LABELS[id]}
-            </div>
-          </button>
-        );
-      })}
+            {EXTRA_CARDS.map((id) => renderCard(id, "amber"))}
+          </div>
+        </div>
+      )}
+
+      {showDiffs && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+            Changes Since Saved Snapshot
+          </div>
+          <div
+            className="grid grid-cols-2 gap-3 sm:grid-cols-3"
+            role="group"
+            aria-label="Changes since saved snapshot"
+          >
+            {DIFF_CARDS.map((id) => renderCard(id, "emerald"))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

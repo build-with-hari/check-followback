@@ -5,6 +5,7 @@ export type CsvRow = {
   category: string;
   youFollowedAt?: number | null;
   followedYouAt?: number | null;
+  eventAt?: number | null;
 };
 
 function escapeCsvCell(value: string): string {
@@ -12,15 +13,15 @@ function escapeCsvCell(value: string): string {
 }
 
 export function buildCsvContent(rows: CsvRow[]): string {
-  const header = "username,category,you_followed_at,followed_you_at";
-  const lines = rows.map(
-    (r) =>
-      [
-        escapeCsvCell(r.username),
-        escapeCsvCell(r.category),
-        escapeCsvCell(formatFollowDateForCsv(r.youFollowedAt)),
-        escapeCsvCell(formatFollowDateForCsv(r.followedYouAt)),
-      ].join(","),
+  const header = "username,category,you_followed_at,followed_you_at,event_date";
+  const lines = rows.map((r) =>
+    [
+      escapeCsvCell(r.username),
+      escapeCsvCell(r.category),
+      escapeCsvCell(formatFollowDateForCsv(r.youFollowedAt)),
+      escapeCsvCell(formatFollowDateForCsv(r.followedYouAt)),
+      escapeCsvCell(formatFollowDateForCsv(r.eventAt)),
+    ].join(","),
   );
   return [header, ...lines].join("\n");
 }
