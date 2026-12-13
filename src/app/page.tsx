@@ -9,18 +9,65 @@ import {
   type UploadDropzoneHandle,
 } from "@/components/UploadDropzone";
 import { UsernameList } from "@/components/UsernameList";
-import type { CompareResult } from "@/lib/compare-follow-lists";
+import type { CompareResult, FollowAccount } from "@/lib/compare-follow-lists";
 import { compareFollowLists } from "@/lib/compare-follow-lists";
 import type { CsvRow } from "@/lib/csv";
+import { parseInstagramExportFromFiles } from "@/lib/instagram-export";
 import type { ResultCategoryId } from "@/lib/result-category";
 import { CATEGORY_LABELS } from "@/lib/result-category";
-import { parseInstagramExportFromFiles } from "@/lib/instagram-export";
 import { useCallback, useMemo, useRef, useState } from "react";
 
-function filterUsernames(usernames: string[], query: string): string[] {
+type SortOrder = "alpha" | "newest" | "oldest";
+
+function filterAccounts(
+  accounts: FollowAccount[],
+  query: string,
+): FollowAccount[] {
   const q = query.trim().toLowerCase();
-  if (!q) return usernames;
-  return usernames.filter((u) => u.includes(q));
+  if (!q) return accounts;
+  return accounts.filter((a) => a.username.includes(q));
+}
+
+function getSortTimestamp(
+  account: FollowAccount,
+  category: ResultCategoryId,
+): number | null {
+  switch (category) {
+    case "following":
+    case "notFollowingBack":
+      return account.youFollowedAt;
+    case "followers":
+    case "peopleYouDontFollowBack":
+      return account.followedYouAt;
+    case "mutuals": {
+      const a = account.youFollowedAt;
+      const b = account.followedYouAt;
+      if (a != null && b != null) return Math.max(a, b);
+      return a ?? b ?? null;
+    }
+  }
+}
+
+function sortAccounts(
+  accounts: FollowAccount[],
+  category: ResultCategoryId,
+  sortOrder: SortOrder,
+): FollowAccount[] {
+  if (sortOrder === "alpha") return accounts;
+
+  return [...accounts].sort((a, b) => {
+    const ta = getSortTimestamp(a, category);
+    const tb = getSortTimestamp(b, category);
+
+    if (ta === null && tb === null) return a.username.localeCompare(b.username);
+    if (ta === null) return 1;
+    if (tb === null) return -1;
+
+    if (ta !== tb) {
+      return sortOrder === "newest" ? tb - ta : ta - tb;
+    }
+    return a.username.localeCompare(b.username);
+  });
 }
 
 export default function Home() {
@@ -31,13 +78,10 @@ export default function Home() {
     following: number;
     followers: number;
   } | null>(null);
-  const [sourceLists, setSourceLists] = useState<{
-    following: string[];
-    followers: string[];
-  } | null>(null);
   const [activeCategory, setActiveCategory] =
     useState<ResultCategoryId>("notFollowingBack");
   const [search, setSearch] = useState("");
+  const [sortOrder, setSortOrder] = useState<SortOrder>("alpha");
   const [guideOpen, setGuideOpen] = useState(false);
   const uploadDropzoneRef = useRef<UploadDropzoneHandle>(null);
 
@@ -60,9 +104,9 @@ export default function Home() {
   const resetForNewUpload = useCallback(() => {
     setCompare(null);
     setTotals(null);
-    setSourceLists(null);
     setError(null);
     setSearch("");
+    setSortOrder("alpha");
     setActiveCategory("notFollowingBack");
     scrollToUpload();
     // Still part of the same user gesture; may be blocked in some browsers.
@@ -76,34 +120,26 @@ export default function Home() {
     setError(null);
     setCompare(null);
     setTotals(null);
-    setSourceLists(null);
     try {
       const result = await parseInstagramExportFromFiles(files);
       if (!result.ok) {
         setError(result.message);
         return;
       }
-      const followingSorted = [...result.followingUsernames].sort((a, b) =>
-        a.localeCompare(b),
-      );
-      const followersSorted = [...result.followerUsernames].sort((a, b) =>
-        a.localeCompare(b),
-      );
       const compared = compareFollowLists(
         result.followingUsernames,
         result.followerUsernames,
+        result.followingTimestamps,
+        result.followerTimestamps,
       );
       setCompare(compared);
       setTotals({
         following: result.followingUsernames.length,
         followers: result.followerUsernames.length,
       });
-      setSourceLists({
-        following: followingSorted,
-        followers: followersSorted,
-      });
       setActiveCategory("notFollowingBack");
       setSearch("");
+      setSortOrder("alpha");
     } catch {
       setError(
         "Something went wrong while reading your files. Try again with a fresh export.",
@@ -114,31 +150,33 @@ export default function Home() {
   }, []);
 
   const activeList = useMemo(() => {
-    if (!compare || !sourceLists) return [];
+    if (!compare) return [];
     switch (activeCategory) {
       case "following":
-        return sourceLists.following;
+        return compare.followingAccounts;
       case "followers":
-        return sourceLists.followers;
+        return compare.followerAccounts;
       case "notFollowingBack":
-        return compare.notFollowingBack;
+        return compare.notFollowingBackAccounts;
       case "peopleYouDontFollowBack":
-        return compare.peopleYouDontFollowBack;
+        return compare.peopleYouDontFollowBackAccounts;
       case "mutuals":
-        return compare.mutuals;
+        return compare.mutualAccounts;
     }
-  }, [compare, sourceLists, activeCategory]);
+  }, [compare, activeCategory]);
 
-  const filteredList = useMemo(
-    () => filterUsernames(activeList, search),
-    [activeList, search],
-  );
+  const filteredList = useMemo(() => {
+    const filtered = filterAccounts(activeList, search);
+    return sortAccounts(filtered, activeCategory, sortOrder);
+  }, [activeList, search, activeCategory, sortOrder]);
 
   const csvRows: CsvRow[] = useMemo(
     () =>
-      filteredList.map((username) => ({
-        username,
+      filteredList.map((account) => ({
+        username: account.username,
         category: CATEGORY_LABELS[activeCategory],
+        youFollowedAt: account.youFollowedAt,
+        followedYouAt: account.followedYouAt,
       })),
     [filteredList, activeCategory],
   );
@@ -223,7 +261,7 @@ export default function Home() {
           onJsonFilesReady={() => afterGuideClosePickFiles("json")}
         />
 
-        {compare && totals && sourceLists && (
+        {compare && totals && (
           <section className="space-y-6">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
               <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-50">
@@ -259,19 +297,39 @@ export default function Home() {
                 </p>
               </div>
 
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <label className="flex flex-1 flex-col gap-1 text-sm sm:max-w-md">
-                  <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                    Search
-                  </span>
-                  <input
-                    type="search"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Filter by username…"
-                    className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                  />
-                </label>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-end">
+                  <label className="flex flex-1 flex-col gap-1 text-sm sm:max-w-md">
+                    <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                      Search
+                    </span>
+                    <input
+                      type="search"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Filter by username…"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1 text-sm sm:w-44">
+                    <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                      Sort by
+                    </span>
+                    <select
+                      value={sortOrder}
+                      onChange={(e) =>
+                        setSortOrder(e.target.value as SortOrder)
+                      }
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                    >
+                      <option value="alpha">Username (A–Z)</option>
+                      <option value="newest">Newest first</option>
+                      <option value="oldest">Oldest first</option>
+                    </select>
+                  </label>
+                </div>
+
                 <ExportCsvButton rows={csvRows} />
               </div>
 
@@ -283,7 +341,8 @@ export default function Home() {
               </p>
 
               <UsernameList
-                usernames={filteredList}
+                accounts={filteredList}
+                category={activeCategory}
                 emptyMessage={
                   search.trim()
                     ? "No usernames match your search."
