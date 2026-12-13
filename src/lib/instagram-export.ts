@@ -1,6 +1,8 @@
 import JSZip from "jszip";
 import {
   extractRelationshipEntry,
+  formatShortDate,
+  normalizeTimestampSeconds,
   type RelationshipEntry,
 } from "@/lib/instagram-username";
 
@@ -14,6 +16,10 @@ export type InstagramParseSuccess = {
   pendingRequestTimestamps: Record<string, number | null>;
   recentlyUnfollowedUsernames: string[];
   recentlyUnfollowedTimestamps: Record<string, number | null>;
+  /** Best-effort export date in milliseconds (filename date, latest timestamp, or file modified date). */
+  exportDateMs?: number;
+  /** Original filename or friendly label for this upload. */
+  sourceName?: string;
 };
 
 export type InstagramParseFailure = {
@@ -22,6 +28,19 @@ export type InstagramParseFailure = {
 };
 
 export type InstagramParseResult = InstagramParseSuccess | InstagramParseFailure;
+
+export type ParsedZipEntry = {
+  id: string;
+  fileName: string;
+  label: string;
+  exportDateMs: number;
+  data: InstagramParseSuccess;
+};
+
+export type MultiZipParseResult = {
+  parsed: ParsedZipEntry[];
+  errors: { fileName: string; message: string }[];
+};
 
 const IGNORED_RELATIONSHIP_BASENAMES = new Set(
   [
@@ -198,6 +217,33 @@ function mergeUniqueEntries(entries: RelationshipEntry[]): {
   };
 }
 
+function inferDateFromFilename(name: string): number | null {
+  // Matches Instagram's default naming: instagram-user-2026-12-13-xyz.zip or 2026_12_13
+  const match = name.match(/(20\d{2})[-_](\d{2})[-_](\d{2})/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const date = new Date(year, month - 1, day, 12, 0, 0);
+  return Number.isNaN(date.getTime()) ? null : date.getTime();
+}
+
+function findLatestTimestampMs(
+  ...maps: Record<string, number | null>[]
+): number | null {
+  let maxSec = 0;
+  for (const map of maps) {
+    for (const val of Object.values(map)) {
+      const sec = normalizeTimestampSeconds(val);
+      if (sec !== null && sec > maxSec) {
+        maxSec = sec;
+      }
+    }
+  }
+  return maxSec > 0 ? maxSec * 1000 : null;
+}
+
 type CollectedTexts = {
   followingTexts: string[];
   followerTexts: string[];
@@ -205,6 +251,7 @@ type CollectedTexts = {
   recentlyUnfollowedTexts: string[];
   jsonEntryCount: number;
   matchedPathCount: number;
+  latestEntryDateMs: number | null;
 };
 
 async function readZipEntries(zipBuffer: ArrayBuffer): Promise<CollectedTexts> {
@@ -221,6 +268,7 @@ async function readZipEntries(zipBuffer: ArrayBuffer): Promise<CollectedTexts> {
   const recentlyUnfollowedTexts: string[] = [];
   let jsonEntryCount = 0;
   let matchedPathCount = 0;
+  let latestEntryDateMs: number | null = null;
 
   const names = Object.keys(zip.files);
   for (const name of names) {
@@ -237,6 +285,16 @@ async function readZipEntries(zipBuffer: ArrayBuffer): Promise<CollectedTexts> {
     if (!kind) continue;
 
     matchedPathCount += 1;
+
+    if (entry.date instanceof Date && !Number.isNaN(entry.date.getTime())) {
+      const ms = entry.date.getTime();
+      // Ignore default epoch/DOS zero dates
+      if (ms > Date.UTC(2010, 0, 1)) {
+        latestEntryDateMs =
+          latestEntryDateMs === null ? ms : Math.max(latestEntryDateMs, ms);
+      }
+    }
+
     const text = await entry.async("string");
 
     switch (kind) {
@@ -262,6 +320,7 @@ async function readZipEntries(zipBuffer: ArrayBuffer): Promise<CollectedTexts> {
     recentlyUnfollowedTexts,
     jsonEntryCount,
     matchedPathCount,
+    latestEntryDateMs,
   };
 }
 
@@ -318,8 +377,18 @@ export async function parseInstagramExportFromFiles(
   const recentlyUnfollowedTexts: string[] = [];
   let zipHadJson = false;
   let zipMatchedAny = false;
+  let latestZipEntryDateMs: number | null = null;
+  let filenameDateMs: number | null = null;
+  let primarySourceName: string | undefined;
 
   for (const file of files) {
+    if (!primarySourceName) primarySourceName = file.name;
+    const fromName = inferDateFromFilename(file.name);
+    if (fromName !== null) {
+      filenameDateMs =
+        filenameDateMs === null ? fromName : Math.max(filenameDateMs, fromName);
+    }
+
     const name = file.name.toLowerCase();
     if (name.endsWith(".zip")) {
       let collected: CollectedTexts;
@@ -337,6 +406,12 @@ export async function parseInstagramExportFromFiles(
       }
       zipHadJson ||= collected.jsonEntryCount > 0;
       zipMatchedAny ||= collected.matchedPathCount > 0;
+      if (collected.latestEntryDateMs !== null) {
+        latestZipEntryDateMs =
+          latestZipEntryDateMs === null
+            ? collected.latestEntryDateMs
+            : Math.max(latestZipEntryDateMs, collected.latestEntryDateMs);
+      }
       followingTexts.push(...collected.followingTexts);
       followerTexts.push(...collected.followerTexts);
       pendingRequestTexts.push(...collected.pendingRequestTexts);
@@ -427,7 +502,6 @@ export async function parseInstagramExportFromFiles(
     throw e;
   }
 
-  // Optional extra files: ignore malformed shards rather than failing the core comparison.
   for (const t of pendingRequestTexts) {
     try {
       rawPendingParsed.push(...parsePendingRequestsJsonText(t).entries);
@@ -479,6 +553,16 @@ export async function parseInstagramExportFromFiles(
     };
   }
 
+  const fileModifiedMs = files.reduce(
+    (max, f) => (f.lastModified > max ? f.lastModified : max),
+    0,
+  );
+  const exportDateMs =
+    filenameDateMs ??
+    latestZipEntryDateMs ??
+    findLatestTimestampMs(mergedFollowing.timestamps, mergedFollowers.timestamps) ??
+    (fileModifiedMs > 0 ? fileModifiedMs : Date.now());
+
   return {
     ok: true,
     followingUsernames: mergedFollowing.usernames,
@@ -489,5 +573,46 @@ export async function parseInstagramExportFromFiles(
     pendingRequestTimestamps: mergedPending.timestamps,
     recentlyUnfollowedUsernames: mergedUnfollowed.usernames,
     recentlyUnfollowedTimestamps: mergedUnfollowed.timestamps,
+    exportDateMs,
+    sourceName: primarySourceName,
   };
+}
+
+/**
+ * Parses multiple Instagram export ZIPs independently and sorts them
+ * chronologically (oldest → newest) for multi-ZIP diff comparison.
+ */
+export async function parseMultipleZipExports(
+  zipFiles: File[],
+): Promise<MultiZipParseResult> {
+  const parsed: ParsedZipEntry[] = [];
+  const errors: { fileName: string; message: string }[] = [];
+
+  for (let i = 0; i < zipFiles.length; i += 1) {
+    const file = zipFiles[i];
+    const result = await parseInstagramExportFromFiles([file]);
+    if (!result.ok) {
+      errors.push({ fileName: file.name, message: result.message });
+      continue;
+    }
+
+    const exportDateMs = result.exportDateMs ?? (file.lastModified || Date.now());
+    const shortDate = formatShortDate(exportDateMs);
+    const label = shortDate ? `${shortDate} (${file.name})` : file.name;
+
+    parsed.push({
+      id: `zip_${exportDateMs}_${i}_${file.name}`,
+      fileName: file.name,
+      label,
+      exportDateMs,
+      data: result,
+    });
+  }
+
+  parsed.sort((a, b) => {
+    if (a.exportDateMs !== b.exportDateMs) return a.exportDateMs - b.exportDateMs;
+    return a.fileName.localeCompare(b.fileName);
+  });
+
+  return { parsed, errors };
 }

@@ -57,6 +57,7 @@ function renderDateMeta(account: FollowAccount, category: ResultCategoryId) {
   if (
     category === "following" ||
     category === "notFollowingBack" ||
+    category === "newlyFollowed" ||
     category === "unfollowedByYou"
   ) {
     return (
@@ -85,7 +86,6 @@ function renderDateMeta(account: FollowAccount, category: ResultCategoryId) {
     );
   }
 
-  // Mutuals: both timestamps + who followed first badge
   const direction = getMutualFollowDirection(account);
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 sm:justify-end">

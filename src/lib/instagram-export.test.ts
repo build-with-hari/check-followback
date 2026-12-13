@@ -1,5 +1,10 @@
+import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { parseInstagramExportFromFiles } from "./instagram-export";
+import {
+  parseInstagramExportFromFiles,
+  parseMultipleZipExports,
+} from "./instagram-export";
+import { diffWithSnapshot } from "./storage";
 
 describe("parseInstagramExportFromFiles", () => {
   it("parses loose following.json + followers_1.json shapes with timestamps", async () => {
@@ -166,7 +171,9 @@ describe("parseInstagramExportFromFiles", () => {
       relationships_following: [
         {
           title: "y",
-          string_list_data: [{ href: "https://www.instagram.com/_u/y", timestamp: 1 }],
+          string_list_data: [
+            { href: "https://www.instagram.com/_u/y", timestamp: 1 },
+          ],
         },
       ],
     });
@@ -181,5 +188,62 @@ describe("parseInstagramExportFromFiles", () => {
     if (!result.ok) return;
     expect(result.followingUsernames).toEqual(["y"]);
     expect(result.followerUsernames).toEqual(["z"]);
+  });
+});
+
+describe("parseMultipleZipExports", () => {
+  it("sorts multiple ZIPs chronologically by filename date and computes diffs", async () => {
+    const makeZip = async (
+      name: string,
+      followers: string[],
+      following: string[],
+    ) => {
+      const zip = new JSZip();
+      zip.file(
+        "connections/followers_and_following/followers_1.json",
+        JSON.stringify(
+          followers.map((u) => ({
+            title: "",
+            string_list_data: [{ value: u, timestamp: 1700000000 }],
+          })),
+        ),
+      );
+      zip.file(
+        "connections/followers_and_following/following.json",
+        JSON.stringify({
+          relationships_following: following.map((u) => ({
+            title: u,
+            string_list_data: [{ timestamp: 1700000000 }],
+          })),
+        }),
+      );
+      const buf = await zip.generateAsync({ type: "arraybuffer" });
+      return new File([buf], name, { type: "application/zip" });
+    };
+
+    const dec13 = await makeZip(
+      "instagram-me-2026-12-13.zip",
+      ["alice", "charlie"],
+      ["alice", "dave"],
+    );
+    const dec11 = await makeZip(
+      "instagram-me-2026-12-11.zip",
+      ["alice", "bob"],
+      ["alice", "bob"],
+    );
+
+    // Pass out of order to verify chronological sorting
+    const { parsed, errors } = await parseMultipleZipExports([dec13, dec11]);
+    expect(errors).toEqual([]);
+    expect(parsed.map((p) => p.fileName)).toEqual([
+      "instagram-me-2026-12-11.zip",
+      "instagram-me-2026-12-13.zip",
+    ]);
+
+    const diff = diffWithSnapshot(parsed[1].data, parsed[0].data);
+    expect(diff.lostFollowers.map((a) => a.username)).toEqual(["bob"]);
+    expect(diff.newFollowers.map((a) => a.username)).toEqual(["charlie"]);
+    expect(diff.newlyFollowed.map((a) => a.username)).toEqual(["dave"]);
+    expect(diff.unfollowedByYou.map((a) => a.username)).toEqual(["bob"]);
   });
 });

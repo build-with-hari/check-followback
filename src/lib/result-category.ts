@@ -8,6 +8,7 @@ export type ResultCategoryId =
   | "recentlyUnfollowed"
   | "lostFollowers"
   | "newFollowers"
+  | "newlyFollowed"
   | "unfollowedByYou";
 
 export const CATEGORY_LABELS: Record<ResultCategoryId, string> = {
@@ -20,6 +21,7 @@ export const CATEGORY_LABELS: Record<ResultCategoryId, string> = {
   recentlyUnfollowed: "Recently Unfollowed",
   lostFollowers: "Lost Followers",
   newFollowers: "New Followers",
+  newlyFollowed: "Newly Followed",
   unfollowedByYou: "Unfollowed by You",
 };
 
@@ -33,5 +35,6 @@ export const CATEGORY_FILE_SLUGS: Record<ResultCategoryId, string> = {
   recentlyUnfollowed: "recently-unfollowed",
   lostFollowers: "lost-followers",
   newFollowers: "new-followers",
+  newlyFollowed: "newly-followed",
   unfollowedByYou: "unfollowed-by-you",
 };

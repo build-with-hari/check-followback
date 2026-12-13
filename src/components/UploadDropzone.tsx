@@ -91,10 +91,11 @@ export const UploadDropzone = forwardRef<
         ].join(" ")}
       >
         <span className="text-base font-medium text-zinc-900 dark:text-zinc-50">
-          Drop your export ZIP or JSON files here
+          Drop 1 export ZIP/JSON — or drop multiple ZIPs to compare over time
         </span>
-        <span className="max-w-md text-sm text-zinc-600 dark:text-zinc-400">
-          Or click to browse — official Instagram JSON export only.
+        <span className="max-w-lg text-sm text-zinc-600 dark:text-zinc-400">
+          Click to browse. Single uploads auto-save locally to compare with future
+          exports; selecting 2+ ZIPs opens a chronological diff view.
         </span>
       </button>
       <input

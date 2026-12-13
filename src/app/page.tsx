@@ -4,22 +4,30 @@ import { ExportCsvButton } from "@/components/ExportCsvButton";
 import { ExportGuideModal } from "@/components/ExportGuideModal";
 import { InsightsBar } from "@/components/InsightsBar";
 import { PrivacyBanner } from "@/components/PrivacyBanner";
+import { SnapshotCompareBar } from "@/components/SnapshotCompareBar";
 import { SummaryCounts } from "@/components/SummaryCounts";
 import {
   UploadDropzone,
   type UploadDropzoneHandle,
 } from "@/components/UploadDropzone";
 import { UsernameList } from "@/components/UsernameList";
-import type { CompareResult, FollowAccount } from "@/lib/compare-follow-lists";
+import type { FollowAccount } from "@/lib/compare-follow-lists";
 import {
   compareFollowLists,
   computeExportInsights,
 } from "@/lib/compare-follow-lists";
 import type { CsvRow } from "@/lib/csv";
-import type { InstagramParseSuccess } from "@/lib/instagram-export";
-import { parseInstagramExportFromFiles } from "@/lib/instagram-export";
+import type {
+  InstagramParseSuccess,
+  ParsedZipEntry,
+} from "@/lib/instagram-export";
+import {
+  parseInstagramExportFromFiles,
+  parseMultipleZipExports,
+} from "@/lib/instagram-export";
 import {
   formatLocalDateStamp,
+  formatShortDate,
   isDeletedInstagramAccount,
   normalizeTimestampSeconds,
 } from "@/lib/instagram-username";
@@ -30,16 +38,20 @@ import {
 } from "@/lib/result-category";
 import type { SavedSnapshot } from "@/lib/storage";
 import {
-  clearSnapshot,
+  areSnapshotsIdentical,
+  clearAllSnapshots,
+  createSnapshot,
   diffWithSnapshot,
   downloadJsonFile,
+  loadAutoSavePreference,
   loadReviewed,
-  loadSnapshot,
+  loadSnapshots,
   loadWhitelist,
-  parseSnapshotJson,
+  parseSnapshotsBackupJson,
   parseWhitelistJson,
+  saveAutoSavePreference,
   saveReviewed,
-  saveSnapshot,
+  saveSnapshots,
   saveWhitelist,
 } from "@/lib/storage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -56,6 +68,15 @@ type DateFilter =
 
 const DAY_SECONDS = 86_400;
 
+function isDiffCategory(cat: ResultCategoryId): boolean {
+  return (
+    cat === "lostFollowers" ||
+    cat === "newFollowers" ||
+    cat === "newlyFollowed" ||
+    cat === "unfollowedByYou"
+  );
+}
+
 function getCategoryTimestamp(
   account: FollowAccount,
   category: ResultCategoryId,
@@ -66,6 +87,7 @@ function getCategoryTimestamp(
       return normalizeTimestampSeconds(account.eventAt);
     case "following":
     case "notFollowingBack":
+    case "newlyFollowed":
     case "unfollowedByYou":
       return normalizeTimestampSeconds(account.youFollowedAt);
     case "followers":
@@ -131,10 +153,25 @@ function sortAccounts(
 export default function Home() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [parsedExport, setParsedExport] =
-    useState<InstagramParseSuccess | null>(null);
-  const [compare, setCompare] = useState<CompareResult | null>(null);
 
+  // Single-upload state
+  const [singleExport, setSingleExport] =
+    useState<InstagramParseSuccess | null>(null);
+
+  // Multi-ZIP comparison state
+  const [multiZips, setMultiZips] = useState<ParsedZipEntry[]>([]);
+  const [multiBaselineId, setMultiBaselineId] = useState<string | null>(null);
+  const [multiTargetId, setMultiTargetId] = useState<string | null>(null);
+
+  // Persistent browser history state
+  const [historySnapshots, setHistorySnapshots] = useState<SavedSnapshot[]>([]);
+  const [selectedHistoryBaselineId, setSelectedHistoryBaselineId] = useState<
+    string | null
+  >(null);
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(true);
+  const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
+
+  // Filters & review state
   const [activeCategory, setActiveCategory] =
     useState<ResultCategoryId>("notFollowingBack");
   const [search, setSearch] = useState("");
@@ -146,23 +183,84 @@ export default function Home() {
 
   const [whitelistArr, setWhitelistArr] = useState<string[]>([]);
   const [reviewedArr, setReviewedArr] = useState<string[]>([]);
-  const [savedSnapshot, setSavedSnapshot] = useState<SavedSnapshot | null>(null);
-  const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
 
   const uploadDropzoneRef = useRef<UploadDropzoneHandle>(null);
   const whitelistInputRef = useRef<HTMLInputElement>(null);
 
-  // Hydrate browser-local state after mount to avoid SSR hydration mismatches.
   useEffect(() => {
     setWhitelistArr(loadWhitelist());
     setReviewedArr(loadReviewed());
-    setSavedSnapshot(loadSnapshot());
+    setHistorySnapshots(loadSnapshots());
+    setAutoSaveEnabled(loadAutoSavePreference());
   }, []);
 
   const whitelistSet = useMemo(() => new Set(whitelistArr), [whitelistArr]);
   const reviewedSet = useMemo(() => new Set(reviewedArr), [reviewedArr]);
+
+  const isMultiZipMode = multiZips.length >= 2;
+
+  const activeExport: InstagramParseSuccess | null = useMemo(() => {
+    if (isMultiZipMode) {
+      const target =
+        multiZips.find((z) => z.id === multiTargetId) ??
+        multiZips[multiZips.length - 1];
+      return target?.data ?? null;
+    }
+    return singleExport;
+  }, [isMultiZipMode, multiZips, multiTargetId, singleExport]);
+
+  const compare = useMemo(() => {
+    if (!activeExport) return null;
+    return compareFollowLists(
+      activeExport.followingUsernames,
+      activeExport.followerUsernames,
+      activeExport.followingTimestamps,
+      activeExport.followerTimestamps,
+      activeExport.pendingRequestUsernames,
+      activeExport.pendingRequestTimestamps,
+      activeExport.recentlyUnfollowedUsernames,
+      activeExport.recentlyUnfollowedTimestamps,
+    );
+  }, [activeExport]);
+
+  const activeBaseline = useMemo(() => {
+    if (isMultiZipMode) {
+      const base = multiZips.find((z) => z.id === multiBaselineId);
+      const target = multiZips.find((z) => z.id === multiTargetId);
+      if (!base || !target || base.id === target.id) return null;
+      return {
+        label: `${formatShortDate(base.exportDateMs) || base.fileName} → ${formatShortDate(target.exportDateMs) || target.fileName}`,
+        data: base.data,
+      };
+    }
+
+    if (!selectedHistoryBaselineId || !activeExport) return null;
+    const snap = historySnapshots.find(
+      (s) => s.id === selectedHistoryBaselineId,
+    );
+    if (!snap) return null;
+    const currentLabel =
+      formatShortDate(activeExport.exportDateMs ?? Date.now()) || "Current";
+    return {
+      label: `${snap.label} → ${currentLabel}`,
+      data: snap,
+    };
+  }, [
+    isMultiZipMode,
+    multiZips,
+    multiBaselineId,
+    multiTargetId,
+    selectedHistoryBaselineId,
+    historySnapshots,
+    activeExport,
+  ]);
+
+  const snapshotDiff = useMemo(() => {
+    if (!activeExport || !activeBaseline) return null;
+    return diffWithSnapshot(activeExport, activeBaseline.data);
+  }, [activeExport, activeBaseline]);
 
   const scrollToUpload = useCallback(() => {
     document.getElementById("upload-section")?.scrollIntoView({
@@ -181,8 +279,10 @@ export default function Home() {
   );
 
   const resetForNewUpload = useCallback(() => {
-    setParsedExport(null);
-    setCompare(null);
+    setSingleExport(null);
+    setMultiZips([]);
+    setMultiBaselineId(null);
+    setMultiTargetId(null);
     setError(null);
     setSearch("");
     setSortOrder("alpha");
@@ -195,42 +295,345 @@ export default function Home() {
     );
   }, [scrollToUpload]);
 
-  const handleFiles = useCallback(async (files: File[]) => {
-    setBusy(true);
-    setError(null);
-    setParsedExport(null);
-    setCompare(null);
-    setSnapshotNotice(null);
-    try {
-      const result = await parseInstagramExportFromFiles(files);
-      if (!result.ok) {
-        setError(result.message);
-        return;
+  const handleFiles = useCallback(
+    async (files: File[]) => {
+      setBusy(true);
+      setError(null);
+      setSnapshotNotice(null);
+      try {
+        const zipFiles = files.filter((f) =>
+          f.name.toLowerCase().endsWith(".zip"),
+        );
+
+        // Multi-ZIP upload: parse each ZIP independently & build chronological diff
+        if (zipFiles.length >= 2) {
+          const { parsed, errors } = await parseMultipleZipExports(zipFiles);
+          if (parsed.length === 0) {
+            setError(
+              errors
+                .map((e) => `${e.fileName}: ${e.message}`)
+                .join("\n\n") || "Could not read any of the uploaded ZIP files.",
+            );
+            return;
+          }
+
+          if (parsed.length === 1) {
+            setSingleExport(parsed[0].data);
+            setMultiZips([]);
+            setMultiBaselineId(null);
+            setMultiTargetId(null);
+            if (errors.length > 0) {
+              setError(
+                `Some ZIP files could not be read:\n${errors
+                  .map((e) => `• ${e.fileName}: ${e.message}`)
+                  .join("\n")}`,
+              );
+            }
+            return;
+          }
+
+          const newest = parsed[parsed.length - 1];
+          const previous = parsed[parsed.length - 2];
+
+          setSingleExport(newest.data);
+          setMultiZips(parsed);
+          setMultiBaselineId(previous.id);
+          setMultiTargetId(newest.id);
+          setActiveCategory("lostFollowers");
+          setSearch("");
+          setSortOrder("alpha");
+          setDateFilter("all");
+
+          if (errors.length > 0) {
+            setError(
+              `Loaded ${parsed.length} ZIPs, skipped ${errors.length}:\n${errors
+                .map((e) => `• ${e.fileName}: ${e.message}`)
+                .join("\n")}`,
+            );
+          } else {
+            setSnapshotNotice(
+              `Loaded ${parsed.length} ZIP exports in chronological order. Comparing ${formatShortDate(previous.exportDateMs)} → ${formatShortDate(newest.exportDateMs)}.`,
+            );
+          }
+          return;
+        }
+
+        // Single ZIP or loose JSON files
+        const result = await parseInstagramExportFromFiles(files);
+        if (!result.ok) {
+          setError(result.message);
+          return;
+        }
+
+        setMultiZips([]);
+        setMultiBaselineId(null);
+        setMultiTargetId(null);
+        setSingleExport(result);
+        setSearch("");
+        setSortOrder("alpha");
+        setDateFilter("all");
+
+        const existingHistory = loadSnapshots();
+
+        // Pick the most recent snapshot that differs from this upload as the comparison baseline
+        const previousDistinct = [...existingHistory]
+          .reverse()
+          .find((s) => !areSnapshotsIdentical(s, result));
+
+        const latestSaved = existingHistory[existingHistory.length - 1];
+        const isDuplicateOfLatest =
+          latestSaved && areSnapshotsIdentical(latestSaved, result);
+
+        let updatedHistory = existingHistory;
+
+        if (autoSaveEnabled && !isDuplicateOfLatest) {
+          const newSnap = createSnapshot({
+            followingUsernames: result.followingUsernames,
+            followerUsernames: result.followerUsernames,
+            followingTimestamps: result.followingTimestamps,
+            followerTimestamps: result.followerTimestamps,
+            savedAt: result.exportDateMs ?? Date.now(),
+            sourceName: result.sourceName,
+          });
+          const saveRes = saveSnapshots([...existingHistory, newSnap]);
+          updatedHistory = saveRes.stored;
+          setHistorySnapshots(updatedHistory);
+        } else {
+          setHistorySnapshots(existingHistory);
+        }
+
+        if (previousDistinct) {
+          setSelectedHistoryBaselineId(previousDistinct.id);
+          setActiveCategory("lostFollowers");
+          setSnapshotNotice(
+            isDuplicateOfLatest
+              ? `Auto-comparing against earlier snapshot (${previousDistinct.label}).`
+              : autoSaveEnabled
+                ? `Saved this export to browser history and compared it against ${previousDistinct.label}.`
+                : `Comparing against saved snapshot (${previousDistinct.label}).`,
+          );
+        } else {
+          setSelectedHistoryBaselineId(null);
+          setActiveCategory("notFollowingBack");
+          setSnapshotNotice(
+            isDuplicateOfLatest
+              ? "Matches your latest saved snapshot — no follower or following changes detected."
+              : autoSaveEnabled
+                ? "Saved to browser history. Upload a newer export anytime (e.g., in 2 days) to automatically see who unfollowed or followed you."
+                : "Click Save Snapshot to store this export for future comparison.",
+          );
+        }
+      } catch {
+        setError(
+          "Something went wrong while reading your files. Try again with a fresh export.",
+        );
+      } finally {
+        setBusy(false);
       }
-      const compared = compareFollowLists(
-        result.followingUsernames,
-        result.followerUsernames,
-        result.followingTimestamps,
-        result.followerTimestamps,
-        result.pendingRequestUsernames,
-        result.pendingRequestTimestamps,
-        result.recentlyUnfollowedUsernames,
-        result.recentlyUnfollowedTimestamps,
+    },
+    [autoSaveEnabled],
+  );
+
+  const handleAddMoreZips = useCallback(
+    async (files: File[]) => {
+      const zipFiles = files.filter((f) =>
+        f.name.toLowerCase().endsWith(".zip"),
       );
-      setParsedExport(result);
-      setCompare(compared);
-      setActiveCategory("notFollowingBack");
-      setSearch("");
-      setSortOrder("alpha");
-      setDateFilter("all");
-    } catch {
-      setError(
-        "Something went wrong while reading your files. Try again with a fresh export.",
-      );
-    } finally {
-      setBusy(false);
+      if (zipFiles.length === 0) return;
+
+      setBusy(true);
+      setError(null);
+      try {
+        const { parsed, errors } = await parseMultipleZipExports(zipFiles);
+        if (errors.length > 0) {
+          setError(
+            errors.map((e) => `• ${e.fileName}: ${e.message}`).join("\n"),
+          );
+        }
+        if (parsed.length === 0) return;
+
+        // Combine existing multiZips (or currently loaded singleExport) with the new ZIPs
+        const seed: ParsedZipEntry[] =
+          multiZips.length > 0
+            ? multiZips
+            : singleExport
+              ? [
+                  {
+                    id: `current_${singleExport.exportDateMs ?? Date.now()}`,
+                    fileName: singleExport.sourceName ?? "Current export",
+                    label: `${formatShortDate(singleExport.exportDateMs ?? Date.now()) || "Current"} (${singleExport.sourceName ?? "Current export"})`,
+                    exportDateMs: singleExport.exportDateMs ?? Date.now(),
+                    data: singleExport,
+                  },
+                ]
+              : [];
+
+        const combined = [...seed, ...parsed].sort((a, b) => {
+          if (a.exportDateMs !== b.exportDateMs) {
+            return a.exportDateMs - b.exportDateMs;
+          }
+          return a.fileName.localeCompare(b.fileName);
+        });
+
+        setMultiZips(combined);
+        if (combined.length >= 2) {
+          const newest = combined[combined.length - 1];
+          const previous = combined[combined.length - 2];
+          setMultiBaselineId(previous.id);
+          setMultiTargetId(newest.id);
+          setActiveCategory("lostFollowers");
+          setSnapshotNotice(
+            `Now comparing ${combined.length} ZIP exports chronologically.`,
+          );
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [multiZips, singleExport],
+  );
+
+  const handleSaveCurrentSnapshot = useCallback(() => {
+    if (!activeExport) return;
+    const latest = historySnapshots[historySnapshots.length - 1];
+    if (latest && areSnapshotsIdentical(latest, activeExport)) {
+      setSnapshotNotice("This export is already saved as your latest snapshot.");
+      return;
     }
+
+    const snap = createSnapshot({
+      followingUsernames: activeExport.followingUsernames,
+      followerUsernames: activeExport.followerUsernames,
+      followingTimestamps: activeExport.followingTimestamps,
+      followerTimestamps: activeExport.followerTimestamps,
+      savedAt: Date.now(),
+      sourceName: activeExport.sourceName,
+    });
+
+    const res = saveSnapshots([...historySnapshots, snap]);
+    setHistorySnapshots(res.stored);
+    setSnapshotNotice(
+      res.ok
+        ? "Snapshot saved locally in your browser."
+        : "Browser storage is full. Export and clear old history to free space.",
+    );
+  }, [activeExport, historySnapshots]);
+
+  const handleSaveMultiZipsToHistory = useCallback(() => {
+    if (multiZips.length === 0) return;
+    const next = [...historySnapshots];
+    let added = 0;
+
+    for (const z of multiZips) {
+      const alreadyExists = next.some((s) => areSnapshotsIdentical(s, z.data));
+      if (alreadyExists) continue;
+      next.push(
+        createSnapshot({
+          followingUsernames: z.data.followingUsernames,
+          followerUsernames: z.data.followerUsernames,
+          followingTimestamps: z.data.followingTimestamps,
+          followerTimestamps: z.data.followerTimestamps,
+          savedAt: z.exportDateMs,
+          sourceName: z.fileName,
+          label: z.label,
+        }),
+      );
+      added += 1;
+    }
+
+    const res = saveSnapshots(next);
+    setHistorySnapshots(res.stored);
+    setSnapshotNotice(
+      added > 0
+        ? `Saved ${added} new snapshot${added === 1 ? "" : "s"} to browser history.`
+        : "All uploaded ZIPs are already present in your saved history.",
+    );
+  }, [multiZips, historySnapshots]);
+
+  const handleDeleteHistorySnapshot = useCallback(
+    (id: string) => {
+      const remaining = historySnapshots.filter((s) => s.id !== id);
+      const res = saveSnapshots(remaining);
+      setHistorySnapshots(res.stored);
+      if (selectedHistoryBaselineId === id) {
+        setSelectedHistoryBaselineId(null);
+        setActiveCategory((prev) =>
+          isDiffCategory(prev) ? "notFollowingBack" : prev,
+        );
+      }
+      setSnapshotNotice("Deleted selected snapshot from browser history.");
+    },
+    [historySnapshots, selectedHistoryBaselineId],
+  );
+
+  const handleClearAllHistory = useCallback(() => {
+    clearAllSnapshots();
+    setHistorySnapshots([]);
+    setSelectedHistoryBaselineId(null);
+    setActiveCategory((prev) =>
+      isDiffCategory(prev) ? "notFollowingBack" : prev,
+    );
+    setSnapshotNotice("Cleared all saved browser snapshots.");
   }, []);
+
+  const handleExportHistory = useCallback(() => {
+    if (historySnapshots.length === 0) return;
+    downloadJsonFile(
+      `followback-history-${formatLocalDateStamp()}.json`,
+      { snapshots: historySnapshots },
+    );
+  }, [historySnapshots]);
+
+  const handleImportHistoryFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const imported = parseSnapshotsBackupJson(text);
+        if (!imported) {
+          setSnapshotNotice("Invalid snapshot/history JSON file.");
+          return;
+        }
+        const merged = [...historySnapshots];
+        let added = 0;
+        for (const snap of imported) {
+          if (merged.some((existing) => existing.id === snap.id)) continue;
+          merged.push(snap);
+          added += 1;
+        }
+        const res = saveSnapshots(merged);
+        setHistorySnapshots(res.stored);
+        if (imported.length > 0 && !selectedHistoryBaselineId) {
+          setSelectedHistoryBaselineId(imported[imported.length - 1].id);
+        }
+        setSnapshotNotice(
+          `Imported ${added} snapshot${added === 1 ? "" : "s"} into browser history.`,
+        );
+      } catch {
+        setSnapshotNotice("Could not read history JSON file.");
+      }
+    },
+    [historySnapshots, selectedHistoryBaselineId],
+  );
+
+  const handleToggleAutoSave = useCallback((enabled: boolean) => {
+    setAutoSaveEnabled(enabled);
+    saveAutoSavePreference(enabled);
+  }, []);
+
+  const handleExitMultiZipMode = useCallback(() => {
+    const target =
+      multiZips.find((z) => z.id === multiTargetId) ??
+      multiZips[multiZips.length - 1];
+    if (target) setSingleExport(target.data);
+    setMultiZips([]);
+    setMultiBaselineId(null);
+    setMultiTargetId(null);
+    setActiveCategory((prev) =>
+      isDiffCategory(prev) && !selectedHistoryBaselineId
+        ? "notFollowingBack"
+        : prev,
+    );
+  }, [multiZips, multiTargetId, selectedHistoryBaselineId]);
 
   const handleToggleWhitelist = useCallback((username: string) => {
     setWhitelistArr((prev) => {
@@ -297,58 +700,6 @@ export default function Home() {
     setHideReviewed(false);
   }, []);
 
-  const handleSaveSnapshot = useCallback(() => {
-    if (!parsedExport) return;
-    const snap: SavedSnapshot = {
-      version: 1,
-      savedAt: Date.now(),
-      followingUsernames: parsedExport.followingUsernames,
-      followerUsernames: parsedExport.followerUsernames,
-      followingTimestamps: parsedExport.followingTimestamps,
-      followerTimestamps: parsedExport.followerTimestamps,
-    };
-    saveSnapshot(snap);
-    setSavedSnapshot(snap);
-    setSnapshotNotice("Baseline snapshot saved locally in your browser.");
-  }, [parsedExport]);
-
-  const handleClearSnapshot = useCallback(() => {
-    clearSnapshot();
-    setSavedSnapshot(null);
-    setSnapshotNotice("Baseline snapshot cleared.");
-    setActiveCategory((prev) =>
-      prev === "lostFollowers" ||
-      prev === "newFollowers" ||
-      prev === "unfollowedByYou"
-        ? "notFollowingBack"
-        : prev,
-    );
-  }, []);
-
-  const handleExportSnapshot = useCallback(() => {
-    if (!savedSnapshot) return;
-    downloadJsonFile(
-      `followback-snapshot-${formatLocalDateStamp()}.json`,
-      savedSnapshot,
-    );
-  }, [savedSnapshot]);
-
-  const handleImportSnapshotFile = useCallback(async (file: File) => {
-    try {
-      const text = await file.text();
-      const snap = parseSnapshotJson(text);
-      if (!snap) {
-        setSnapshotNotice("Invalid snapshot JSON file.");
-        return;
-      }
-      saveSnapshot(snap);
-      setSavedSnapshot(snap);
-      setSnapshotNotice("Baseline snapshot imported and active.");
-    } catch {
-      setSnapshotNotice("Could not read snapshot file.");
-    }
-  }, []);
-
   const deletedCount = useMemo(() => {
     if (!compare) return 0;
     const deleted = new Set<string>();
@@ -365,12 +716,6 @@ export default function Home() {
     return deleted.size;
   }, [compare]);
 
-  const snapshotDiff = useMemo(() => {
-    if (!parsedExport || !savedSnapshot) return null;
-    return diffWithSnapshot(parsedExport, savedSnapshot);
-  }, [parsedExport, savedSnapshot]);
-
-  // Apply the hideDeleted filter consistently across all category buckets and stats.
   const visibleBuckets = useMemo(() => {
     if (!compare) return null;
     const keepAccount = (a: FollowAccount) =>
@@ -387,6 +732,7 @@ export default function Home() {
       recentlyUnfollowed: compare.recentlyUnfollowedAccounts.filter(keepAccount),
       lostFollowers: (snapshotDiff?.lostFollowers ?? []).filter(keepAccount),
       newFollowers: (snapshotDiff?.newFollowers ?? []).filter(keepAccount),
+      newlyFollowed: (snapshotDiff?.newlyFollowed ?? []).filter(keepAccount),
       unfollowedByYou: (snapshotDiff?.unfollowedByYou ?? []).filter(keepAccount),
     };
   }, [compare, snapshotDiff, hideDeleted]);
@@ -478,6 +824,7 @@ export default function Home() {
         ? ([
             "lostFollowers",
             "newFollowers",
+            "newlyFollowed",
             "unfollowedByYou",
           ] as ResultCategoryId[])
         : []),
@@ -517,10 +864,10 @@ export default function Home() {
     mutuals: "No mutual follows found.",
     pendingRequests: "No pending follow requests found in this export.",
     recentlyUnfollowed: "No recently unfollowed accounts found in this export.",
-    lostFollowers: "No lost followers since your saved baseline snapshot.",
-    newFollowers: "No new followers since your saved baseline snapshot.",
-    unfollowedByYou:
-      "You have not unfollowed anyone since your saved baseline snapshot.",
+    lostFollowers: "No lost followers between these two exports.",
+    newFollowers: "No new followers between these two exports.",
+    newlyFollowed: "No newly followed accounts between these two exports.",
+    unfollowedByYou: "You did not unfollow anyone between these two exports.",
   };
 
   const categoryHeading = CATEGORY_LABELS[activeCategory];
@@ -541,7 +888,8 @@ export default function Home() {
             <strong className="font-medium text-zinc-800 dark:text-zinc-200">
               Following &amp; Followers
             </strong>{" "}
-            lists from Meta&apos;s official export.{" "}
+            lists from Meta&apos;s official export, or upload multiple ZIPs to
+            track changes over time.{" "}
             <button
               type="button"
               onClick={() => setGuideOpen(true)}
@@ -565,6 +913,17 @@ export default function Home() {
           {busy && (
             <p className="text-center text-sm text-zinc-500 dark:text-zinc-400">
               Reading export…
+            </p>
+          )}
+          {!compare && historySnapshots.length > 0 && (
+            <p className="text-center text-xs text-zinc-500 dark:text-zinc-400">
+              {historySnapshots.length} saved{" "}
+              {historySnapshots.length === 1 ? "snapshot" : "snapshots"} stored
+              locally (latest:{" "}
+              <strong className="font-medium text-zinc-700 dark:text-zinc-300">
+                {historySnapshots[historySnapshots.length - 1].label}
+              </strong>
+              ). Upload a new ZIP to see what changed.
             </p>
           )}
         </section>
@@ -636,14 +995,33 @@ export default function Home() {
               </div>
             </div>
 
-            <InsightsBar
-              insights={insights}
-              savedSnapshot={savedSnapshot}
-              onSaveSnapshot={handleSaveSnapshot}
-              onClearSnapshot={handleClearSnapshot}
-              onExportSnapshot={handleExportSnapshot}
-              onImportSnapshotFile={handleImportSnapshotFile}
-              snapshotNotice={snapshotNotice}
+            <InsightsBar insights={insights} />
+
+            <SnapshotCompareBar
+              historySnapshots={historySnapshots}
+              selectedHistoryBaselineId={selectedHistoryBaselineId}
+              autoSaveEnabled={autoSaveEnabled}
+              onToggleAutoSave={handleToggleAutoSave}
+              onSelectHistoryBaseline={(id) => {
+                setSelectedHistoryBaselineId(id);
+                if (!id && isDiffCategory(activeCategory)) {
+                  setActiveCategory("notFollowingBack");
+                }
+              }}
+              onSaveCurrentSnapshot={handleSaveCurrentSnapshot}
+              onDeleteHistorySnapshot={handleDeleteHistorySnapshot}
+              onClearAllHistory={handleClearAllHistory}
+              onExportHistory={handleExportHistory}
+              onImportHistoryFile={handleImportHistoryFile}
+              multiZips={multiZips}
+              multiBaselineId={multiBaselineId}
+              multiTargetId={multiTargetId}
+              onSelectMultiBaseline={setMultiBaselineId}
+              onSelectMultiTarget={setMultiTargetId}
+              onAddMoreZips={handleAddMoreZips}
+              onSaveMultiZipsToHistory={handleSaveMultiZipsToHistory}
+              onExitMultiZipMode={handleExitMultiZipMode}
+              notice={snapshotNotice}
             />
 
             <SummaryCounts
@@ -661,11 +1039,13 @@ export default function Home() {
               mutuals={visibleBuckets.mutuals.length}
               pendingRequests={visibleBuckets.pendingRequests.length}
               recentlyUnfollowed={visibleBuckets.recentlyUnfollowed.length}
+              diffLabel={activeBaseline?.label ?? null}
               diffCounts={
                 snapshotDiff
                   ? {
                       lostFollowers: visibleBuckets.lostFollowers.length,
                       newFollowers: visibleBuckets.newFollowers.length,
+                      newlyFollowed: visibleBuckets.newlyFollowed.length,
                       unfollowedByYou: visibleBuckets.unfollowedByYou.length,
                     }
                   : null
@@ -849,7 +1229,7 @@ export default function Home() {
               </p>
 
               <UsernameList
-                key={`${activeCategory}-${search}-${sortOrder}-${dateFilter}-${hideReviewed}-${showKept}-${hideDeleted}`}
+                key={`${activeCategory}-${search}-${sortOrder}-${dateFilter}-${hideReviewed}-${showKept}-${hideDeleted}-${multiTargetId ?? ""}-${multiBaselineId ?? ""}`}
                 accounts={filteredList}
                 category={activeCategory}
                 whitelist={whitelistSet}

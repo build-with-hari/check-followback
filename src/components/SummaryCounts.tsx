@@ -11,9 +11,11 @@ type SummaryCountsProps = {
   mutuals: number;
   pendingRequests: number;
   recentlyUnfollowed: number;
+  diffLabel?: string | null;
   diffCounts?: {
     lostFollowers: number;
     newFollowers: number;
+    newlyFollowed: number;
     unfollowedByYou: number;
   } | null;
   selectedCategory: ResultCategoryId;
@@ -36,12 +38,13 @@ const EXTRA_CARDS: ResultCategoryId[] = [
 const DIFF_CARDS: ResultCategoryId[] = [
   "lostFollowers",
   "newFollowers",
+  "newlyFollowed",
   "unfollowedByYou",
 ];
 
 function countForCategory(
   id: ResultCategoryId,
-  props: Omit<SummaryCountsProps, "selectedCategory" | "onSelect">,
+  props: Omit<SummaryCountsProps, "selectedCategory" | "onSelect" | "diffLabel">,
 ): number {
   switch (id) {
     case "following":
@@ -62,6 +65,8 @@ function countForCategory(
       return props.diffCounts?.lostFollowers ?? 0;
     case "newFollowers":
       return props.diffCounts?.newFollowers ?? 0;
+    case "newlyFollowed":
+      return props.diffCounts?.newlyFollowed ?? 0;
     case "unfollowedByYou":
       return props.diffCounts?.unfollowedByYou ?? 0;
   }
@@ -70,6 +75,7 @@ function countForCategory(
 export function SummaryCounts({
   selectedCategory,
   onSelect,
+  diffLabel,
   ...counts
 }: SummaryCountsProps) {
   const showExtras = counts.pendingRequests > 0 || counts.recentlyUnfollowed > 0;
@@ -136,6 +142,21 @@ export function SummaryCounts({
         {CORE_CARDS.map((id) => renderCard(id))}
       </div>
 
+      {showDiffs && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+            {diffLabel ? `Changes: ${diffLabel}` : "Changes Since Baseline"}
+          </div>
+          <div
+            className="grid grid-cols-2 gap-3 sm:grid-cols-4"
+            role="group"
+            aria-label="Changes between exports"
+          >
+            {DIFF_CARDS.map((id) => renderCard(id, "emerald"))}
+          </div>
+        </div>
+      )}
+
       {showExtras && (
         <div className="space-y-1.5">
           <div className="text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
@@ -147,21 +168,6 @@ export function SummaryCounts({
             aria-label="Extra export categories"
           >
             {EXTRA_CARDS.map((id) => renderCard(id, "amber"))}
-          </div>
-        </div>
-      )}
-
-      {showDiffs && (
-        <div className="space-y-1.5">
-          <div className="text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-            Changes Since Saved Snapshot
-          </div>
-          <div
-            className="grid grid-cols-2 gap-3 sm:grid-cols-3"
-            role="group"
-            aria-label="Changes since saved snapshot"
-          >
-            {DIFF_CARDS.map((id) => renderCard(id, "emerald"))}
           </div>
         </div>
       )}
