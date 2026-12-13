@@ -59,6 +59,16 @@ describe("parseInstagramExportFromFiles", () => {
 
     expect(result.followerUsernames.sort()).toEqual(["edzz2_2", "x_ielxx"]);
     expect(result.followingUsernames.sort()).toEqual(["edzz2_2", "unearthly.hub"]);
+
+    // Added timestamp assertions
+    expect(result.followerTimestamps).toEqual({
+      edzz2_2: 1773296472,
+      x_ielxx: 1773175448,
+    });
+    expect(result.followingTimestamps).toEqual({
+      "unearthly.hub": 1775470267,
+      edzz2_2: 1,
+    });
   });
 
   it("classifies following by relationships_following without standard filename", async () => {

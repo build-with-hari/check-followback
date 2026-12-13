@@ -1,6 +1,10 @@
+import { formatFollowDateForCsv } from "./instagram-username";
+
 export type CsvRow = {
   username: string;
   category: string;
+  youFollowedAt?: number | null;
+  followedYouAt?: number | null;
 };
 
 function escapeCsvCell(value: string): string {
@@ -8,9 +12,15 @@ function escapeCsvCell(value: string): string {
 }
 
 export function buildCsvContent(rows: CsvRow[]): string {
-  const header = "username,category";
+  const header = "username,category,you_followed_at,followed_you_at";
   const lines = rows.map(
-    (r) => `${escapeCsvCell(r.username)},${escapeCsvCell(r.category)}`,
+    (r) =>
+      [
+        escapeCsvCell(r.username),
+        escapeCsvCell(r.category),
+        escapeCsvCell(formatFollowDateForCsv(r.youFollowedAt)),
+        escapeCsvCell(formatFollowDateForCsv(r.followedYouAt)),
+      ].join(","),
   );
   return [header, ...lines].join("\n");
 }

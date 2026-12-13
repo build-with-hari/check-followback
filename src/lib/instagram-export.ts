@@ -1,12 +1,15 @@
 import JSZip from "jszip";
 import {
-  extractUsernameFromRelationshipItem,
+  extractRelationshipEntry,
+  type RelationshipEntry,
 } from "@/lib/instagram-username";
 
 export type InstagramParseSuccess = {
   ok: true;
   followingUsernames: string[];
   followerUsernames: string[];
+  followingTimestamps: Record<string, number | null>;
+  followerTimestamps: Record<string, number | null>;
 };
 
 export type InstagramParseFailure = {
@@ -62,7 +65,7 @@ function zipMemberMatchesExportBasename(normalizedPath: string): boolean {
 type ParsedShard = {
   rawEntryCount: number;
   parsedCount: number;
-  usernames: string[];
+  entries: RelationshipEntry[];
 };
 
 function parseFollowersPayload(data: unknown): ParsedShard {
@@ -74,16 +77,16 @@ function parseFollowersPayload(data: unknown): ParsedShard {
     if (Array.isArray(rf)) items = rf;
   }
 
-  const usernames: string[] = [];
+  const entries: RelationshipEntry[] = [];
   for (const item of items) {
-    const u = extractUsernameFromRelationshipItem(item);
-    if (u) usernames.push(u);
+    const entry = extractRelationshipEntry(item);
+    if (entry) entries.push(entry);
   }
 
   return {
     rawEntryCount: items.length,
-    parsedCount: usernames.length,
-    usernames,
+    parsedCount: entries.length,
+    entries,
   };
 }
 
@@ -94,16 +97,16 @@ function parseFollowingPayload(data: unknown): ParsedShard {
     if (Array.isArray(rf)) items = rf;
   }
 
-  const usernames: string[] = [];
+  const entries: RelationshipEntry[] = [];
   for (const item of items) {
-    const u = extractUsernameFromRelationshipItem(item);
-    if (u) usernames.push(u);
+    const entry = extractRelationshipEntry(item);
+    if (entry) entries.push(entry);
   }
 
   return {
     rawEntryCount: items.length,
-    parsedCount: usernames.length,
-    usernames,
+    parsedCount: entries.length,
+    entries,
   };
 }
 
@@ -136,8 +139,28 @@ function formatDiagnostics(d: ParseDiagnostics): string {
   ].join("\n");
 }
 
-function mergeUnique(usernames: string[]): string[] {
-  return [...new Set(usernames)];
+function mergeUniqueEntries(entries: RelationshipEntry[]): {
+  usernames: string[];
+  timestamps: Record<string, number | null>;
+} {
+  const map = new Map<string, number | null>();
+
+  for (const entry of entries) {
+    const existing = map.get(entry.username);
+    if (existing === undefined) {
+      map.set(entry.username, entry.timestamp);
+    } else if (entry.timestamp !== null) {
+      map.set(
+        entry.username,
+        existing === null ? entry.timestamp : Math.max(existing, entry.timestamp),
+      );
+    }
+  }
+
+  return {
+    usernames: [...map.keys()],
+    timestamps: Object.fromEntries(map),
+  };
 }
 
 async function readZipEntries(zipBuffer: ArrayBuffer): Promise<{
@@ -303,8 +326,8 @@ export async function parseInstagramExportFromFiles(
     };
   }
 
-  let followingUsernames: string[] = [];
-  let followerUsernames: string[] = [];
+  const rawFollowingParsed: RelationshipEntry[] = [];
+  const rawFollowerParsed: RelationshipEntry[] = [];
   let rawFollowingEntries = 0;
   let rawFollowerEntries = 0;
   let parsedFollowingPerFile = 0;
@@ -315,13 +338,13 @@ export async function parseInstagramExportFromFiles(
       const shard = parseFollowingJsonText(t);
       rawFollowingEntries += shard.rawEntryCount;
       parsedFollowingPerFile += shard.parsedCount;
-      followingUsernames.push(...shard.usernames);
+      rawFollowingParsed.push(...shard.entries);
     }
     for (const t of followerTexts) {
       const shard = parseFollowersJsonText(t);
       rawFollowerEntries += shard.rawEntryCount;
       parsedFollowersPerFile += shard.parsedCount;
-      followerUsernames.push(...shard.usernames);
+      rawFollowerParsed.push(...shard.entries);
     }
   } catch (e) {
     if (e instanceof SyntaxError) {
@@ -334,8 +357,8 @@ export async function parseInstagramExportFromFiles(
     throw e;
   }
 
-  followingUsernames = mergeUnique(followingUsernames);
-  followerUsernames = mergeUnique(followerUsernames);
+  const mergedFollowing = mergeUniqueEntries(rawFollowingParsed);
+  const mergedFollowers = mergeUniqueEntries(rawFollowerParsed);
 
   const diagnostics: ParseDiagnostics = {
     followerFilesFound: followerTexts.length,
@@ -344,12 +367,12 @@ export async function parseInstagramExportFromFiles(
     rawFollowingEntries,
     parsedFollowersPerFile,
     parsedFollowingPerFile,
-    uniqueFollowers: followerUsernames.length,
-    uniqueFollowing: followingUsernames.length,
+    uniqueFollowers: mergedFollowers.usernames.length,
+    uniqueFollowing: mergedFollowing.usernames.length,
   };
   const diagBlock = formatDiagnostics(diagnostics);
 
-  if (followingUsernames.length === 0) {
+  if (mergedFollowing.usernames.length === 0) {
     return {
       ok: false,
       message:
@@ -358,7 +381,7 @@ export async function parseInstagramExportFromFiles(
     };
   }
 
-  if (followerUsernames.length === 0) {
+  if (mergedFollowers.usernames.length === 0) {
     return {
       ok: false,
       message:
@@ -369,7 +392,9 @@ export async function parseInstagramExportFromFiles(
 
   return {
     ok: true,
-    followingUsernames,
-    followerUsernames,
+    followingUsernames: mergedFollowing.usernames,
+    followerUsernames: mergedFollowers.usernames,
+    followingTimestamps: mergedFollowing.timestamps,
+    followerTimestamps: mergedFollowers.timestamps,
   };
 }
